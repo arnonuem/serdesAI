@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### OpenAI Chat Completions: request headers and error types
+- Add `OpenAIChatModel::with_header(name, value)`, which sets a header on every
+  request and replaces one of the same name, as on `AnthropicModel`. An API key,
+  organization or project that is no valid header value now fails with
+  `ModelError::Configuration`.
+- Add the opt-in `OpenAIChatModel::with_error_type_as_code(true)`: the error
+  `type` becomes the `code` of `ModelError::Api` when the response has no `code`.
+
 ### Anthropic: claude-opus-5-5 controls and refusals
 - Add adaptive thinking to `AnthropicModel` and `ClaudeCodeOAuthModel`:
   `with_adaptive_thinking()` sends `{"type":"adaptive"}` without a budget and
