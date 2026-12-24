@@ -8,7 +8,7 @@ use crate::profile::{ModelProfile, openai_gpt4o_profile};
 use async_trait::async_trait;
 use base64::Engine;
 use reqwest::Client;
-use reqwest::header::HeaderMap;
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serdes_ai_core::messages::{
     ImageContent, RetryPromptPart, SystemPromptPart, TextPart, ThinkingPart, ToolCallArgs,
     ToolCallPart, ToolReturnPart, UserContent, UserContentPart, UserPromptPart,
@@ -18,7 +18,25 @@ use serdes_ai_core::{
     RequestUsage,
 };
 use serdes_ai_tools::ToolDefinition;
+use std::fmt;
 use std::time::Duration;
+
+/// A caller-supplied request header.
+#[derive(Clone)]
+struct ExtraHeader {
+    name: String,
+    value: String,
+}
+
+/// Renders the NAME (diagnostic) but redacts the VALUE, which may be a secret.
+impl fmt::Debug for ExtraHeader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExtraHeader")
+            .field("name", &self.name)
+            .field("value", &"[REDACTED]")
+            .finish()
+    }
+}
 
 /// OpenAI Chat Completions model.
 #[derive(Debug, Clone)]
@@ -33,6 +51,9 @@ pub struct OpenAIChatModel {
     default_timeout: Duration,
     completion_token_limit: Option<bool>,
     finish_is_terminal: bool,
+    /// Caller-supplied headers, applied to every request in call order.
+    extra_headers: Vec<ExtraHeader>,
+    error_type_as_code: bool,
 }
 
 impl OpenAIChatModel {
@@ -52,6 +73,8 @@ impl OpenAIChatModel {
             default_timeout: Duration::from_secs(120),
             completion_token_limit: None,
             finish_is_terminal: false,
+            extra_headers: Vec::new(),
+            error_type_as_code: false,
         }
     }
 
@@ -104,6 +127,37 @@ impl OpenAIChatModel {
     #[must_use]
     pub fn with_client(mut self, client: Client) -> Self {
         self.client = client;
+        self
+    }
+
+    /// Set a header on every request of this model.
+    ///
+    /// The header REPLACES one of the same name: an earlier `with_header`, a
+    /// default header of the client and the library's own `Authorization`,
+    /// `Content-Type`, `OpenAI-Organization` and `OpenAI-Project`. The model is
+    /// `Clone` and clones share the HTTP client, so a caller can add headers
+    /// for a single request to a clone without giving up pooled connections.
+    ///
+    /// An invalid name or value fails the request with
+    /// [`ModelError::Configuration`]; the value is never part of that message.
+    #[must_use]
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.extra_headers.push(ExtraHeader {
+            name: name.into(),
+            value: value.into(),
+        });
+        self
+    }
+
+    /// Report the error `type` of a response as [`ModelError::Api`] `code` when
+    /// the response has no `code`.
+    ///
+    /// Off by default, because the code takes part in classifying an error.
+    /// Switch it on for a compatible endpoint that tells its errors apart by
+    /// `type` alone.
+    #[must_use]
+    pub fn with_error_type_as_code(mut self, enabled: bool) -> Self {
+        self.error_type_as_code = enabled;
         self
     }
 
@@ -477,11 +531,46 @@ impl OpenAIChatModel {
             .map(Duration::from_secs)
     }
 
+    /// The headers of one request: the library's own, then the caller's.
+    fn build_headers(&self) -> Result<HeaderMap, ModelError> {
+        let mut headers = HeaderMap::new();
+        let mut bearer = header_value("Authorization", &format!("Bearer {}", self.api_key))?;
+        bearer.set_sensitive(true);
+        headers.insert(AUTHORIZATION, bearer);
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        if let Some(ref org) = self.organization {
+            headers.insert(
+                HeaderName::from_static("openai-organization"),
+                header_value("OpenAI-Organization", org)?,
+            );
+        }
+        if let Some(ref project) = self.project {
+            headers.insert(
+                HeaderName::from_static("openai-project"),
+                header_value("OpenAI-Project", project)?,
+            );
+        }
+        for ExtraHeader { name, value } in &self.extra_headers {
+            // The name is escaped, so it cannot forge a log line.
+            let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|e| {
+                ModelError::configuration(format!(
+                    "Invalid header name '{}': {e}",
+                    name.escape_debug()
+                ))
+            })?;
+            headers.insert(header_name, header_value(name, value)?);
+        }
+        Ok(headers)
+    }
+
     /// Handle API error response.
     fn handle_error_response(&self, status: u16, body: &str, headers: &HeaderMap) -> ModelError {
         // Try to parse as OpenAI error
         if let Ok(err) = serde_json::from_str::<OpenAIError>(body) {
-            let code = err.error.code.clone();
+            let code = err.error.code.or_else(|| {
+                (self.error_type_as_code && !err.error.error_type.is_empty())
+                    .then_some(err.error.error_type)
+            });
 
             // Check for specific error types
             if status == 401 {
@@ -508,6 +597,16 @@ impl OpenAIChatModel {
     }
 }
 
+/// Parse a header value; the message names the header, never the value.
+fn header_value(name: &str, value: &str) -> Result<HeaderValue, ModelError> {
+    HeaderValue::from_str(value).map_err(|e| {
+        ModelError::configuration(format!(
+            "Invalid value for header '{}': {e}",
+            name.escape_debug()
+        ))
+    })
+}
+
 #[async_trait]
 impl Model for OpenAIChatModel {
     fn name(&self) -> &str {
@@ -532,21 +631,14 @@ impl Model for OpenAIChatModel {
 
         let timeout = settings.timeout.unwrap_or(self.default_timeout);
 
-        let mut request = self
+        let response = self
             .client
             .post(format!("{}/chat/completions", self.base_url))
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .header("Content-Type", "application/json")
-            .timeout(timeout);
-
-        if let Some(ref org) = self.organization {
-            request = request.header("OpenAI-Organization", org);
-        }
-        if let Some(ref project) = self.project {
-            request = request.header("OpenAI-Project", project);
-        }
-
-        let response = request.json(&body).send().await?;
+            .headers(self.build_headers()?)
+            .timeout(timeout)
+            .json(&body)
+            .send()
+            .await?;
 
         let status = response.status().as_u16();
         if !response.status().is_success() {
@@ -573,21 +665,14 @@ impl Model for OpenAIChatModel {
 
         let timeout = settings.timeout.unwrap_or(self.default_timeout);
 
-        let mut request = self
+        let response = self
             .client
             .post(format!("{}/chat/completions", self.base_url))
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .header("Content-Type", "application/json")
-            .timeout(timeout);
-
-        if let Some(ref org) = self.organization {
-            request = request.header("OpenAI-Organization", org);
-        }
-        if let Some(ref project) = self.project {
-            request = request.header("OpenAI-Project", project);
-        }
-
-        let response = request.json(&body).send().await?;
+            .headers(self.build_headers()?)
+            .timeout(timeout)
+            .json(&body)
+            .send()
+            .await?;
 
         let status = response.status().as_u16();
         if !response.status().is_success() {
